@@ -10,6 +10,12 @@ app.innerHTML = `
   <header>
     <h1>audio lab</h1>
     <p>Mock synthesis for now -- see README. Generation is local Web Audio rendering, no API calls yet.</p>
+    <p class="hint">
+      <span id="audio-status" class="audio-status">audio: not started</span>
+      -- tap "Start audio + load bands" or "Add track" below to start it (Web Audio needs a tap on
+      iOS/Safari). If this shows "running" and you still hear nothing on iPhone, check the physical
+      silent/ring switch -- it mutes Web Audio in Safari and there's no way to code around it.
+    </p>
   </header>
 
   <section class="panel" id="revladder-panel">
@@ -49,20 +55,93 @@ app.innerHTML = `
 `
 
 const provider = new MockProvider()
-const audioContext = new AudioContext()
-const masterGain = audioContext.createGain()
-masterGain.gain.value = 0.9
-masterGain.connect(audioContext.destination)
 
-const revLadderBus = audioContext.createGain()
-revLadderBus.gain.value = 0.8
-revLadderBus.connect(masterGain)
+// -- Shared audio graph, created lazily on the first user gesture ----------
+//
+// iOS Safari only unlocks Web Audio when AudioContext.resume() (and an
+// actual buffer-source start()) happens synchronously inside a direct
+// user-gesture event handler -- the click/touchend callback itself, not a
+// promise continuation after an `await`. The previous version created the
+// AudioContext at module load (before any gesture existed) and called
+// resume() after an `await` in some paths; on desktop Chrome/Firefox that's
+// forgiving enough to still work, but on iOS Safari the context is left
+// permanently suspended and nothing ever plays.
+//
+// Fix: nothing audio-related is created until the first click, and every
+// handler that could be that first click calls unlockAudio() synchronously,
+// before doing anything async.
 
-const revLadder = new RevLadder({
-  audioContext,
-  outputNode: revLadderBus,
-  provider,
-})
+interface AudioGraph {
+  context: AudioContext
+  masterGain: GainNode
+  revLadderBus: GainNode
+  revLadder: RevLadder
+  mixer: Mixer
+}
+
+let graph: AudioGraph | null = null
+
+const audioStatus = document.querySelector<HTMLSpanElement>('#audio-status')
+
+function updateAudioStatus(ctx: AudioContext): void {
+  if (audioStatus) audioStatus.textContent = `audio: ${ctx.state}`
+}
+
+/** Creates the shared AudioContext + node graph on first call; returns the cached one after. */
+function ensureAudioGraph(): AudioGraph {
+  if (graph) return graph
+
+  const context = new AudioContext()
+  context.onstatechange = () => updateAudioStatus(context)
+
+  const masterGain = context.createGain()
+  masterGain.gain.value = 0.9
+  masterGain.connect(context.destination)
+
+  const revLadderBus = context.createGain()
+  revLadderBus.gain.value = 0.8
+  revLadderBus.connect(masterGain)
+
+  const revLadder = new RevLadder({
+    audioContext: context,
+    outputNode: revLadderBus,
+    provider,
+  })
+
+  const mixer = new Mixer(context, masterGain, provider)
+
+  graph = { context, masterGain, revLadderBus, revLadder, mixer }
+  updateAudioStatus(context)
+  return graph
+}
+
+/**
+ * Must be called synchronously at the very top of a user-gesture event
+ * handler, before any `await`. Resumes the context if it's suspended and
+ * plays a silent 1-sample buffer in the same synchronous call stack.
+ *
+ * The silent buffer matters on top of resume(): on iOS Safari, resume()
+ * can resolve and report the context as "running" without actually
+ * routing audio to the speaker until a buffer source has been started
+ * inside the gesture. Playing one here, synchronously, is what actually
+ * unlocks output.
+ *
+ * Returns the resume() promise (already-resolved if the context was
+ * already running) so callers can await it before doing anything that
+ * depends on the context actually being live.
+ */
+function unlockAudio(ctx: AudioContext): Promise<void> {
+  const resumePromise = ctx.state === 'suspended' ? ctx.resume() : Promise.resolve()
+
+  const unlockBuffer = ctx.createBuffer(1, 1, ctx.sampleRate)
+  const unlockSource = ctx.createBufferSource()
+  unlockSource.buffer = unlockBuffer
+  unlockSource.connect(ctx.destination)
+  unlockSource.onended = () => unlockSource.disconnect()
+  unlockSource.start(0)
+
+  return resumePromise
+}
 
 // -- Rev ladder wiring --------------------------------------------------
 
@@ -77,10 +156,16 @@ function formatRpm(rpm: number): string {
 }
 
 revStartButton?.addEventListener('click', () => {
+  if (!revStartButton) return
+
+  // Synchronous, still inside the click's call stack: create the shared
+  // context if needed and unlock it before anything async happens.
+  const { context, revLadder } = ensureAudioGraph()
+  const resumePromise = unlockAudio(context)
+
+  revStartButton.disabled = true
   void (async () => {
-    if (!revStartButton) return
-    revStartButton.disabled = true
-    if (audioContext.state === 'suspended') await audioContext.resume()
+    await resumePromise
     if (revStatus) revStatus.textContent = 'generating bands...'
     await revLadder.load((done, total) => {
       if (revStatus) revStatus.textContent = `generating bands... (${done}/${total})`
@@ -93,14 +178,15 @@ revStartButton?.addEventListener('click', () => {
 })
 
 revSlider?.addEventListener('input', () => {
-  if (!revSlider) return
+  if (!revSlider || !graph) return
   const value = Number(revSlider.value)
-  revLadder.setRpm(value)
+  graph.revLadder.setRpm(value)
   if (revRpmReadout) revRpmReadout.textContent = formatRpm(value)
 })
 
 revBlipButton?.addEventListener('click', () => {
-  revLadder.blipThrottle((rpm) => {
+  if (!graph) return
+  graph.revLadder.blipThrottle((rpm) => {
     if (revSlider) revSlider.value = String(Math.round(rpm))
     if (revRpmReadout) revRpmReadout.textContent = formatRpm(rpm)
   })
@@ -108,10 +194,9 @@ revBlipButton?.addEventListener('click', () => {
 
 // -- Mixer wiring ---------------------------------------------------------
 
-const mixer = new Mixer(audioContext, masterGain, provider)
 const tracksContainer = document.querySelector<HTMLDivElement>('#mixer-tracks')
 
-function renderTrackRow(track: MixerTrack): HTMLElement {
+function renderTrackRow(track: MixerTrack, mixer: Mixer): HTMLElement {
   const row = document.createElement('div')
   row.className = 'track'
 
@@ -193,8 +278,10 @@ function renderTrackRow(track: MixerTrack): HTMLElement {
 
   generateButton.addEventListener('click', () => {
     const prompt = promptInput.value.trim() || 'untitled track'
+    const { context } = ensureAudioGraph()
+    const resumePromise = unlockAudio(context)
     void (async () => {
-      if (audioContext.state === 'suspended') await audioContext.resume()
+      await resumePromise
       await track.generate(prompt)
     })()
   })
@@ -205,8 +292,10 @@ function renderTrackRow(track: MixerTrack): HTMLElement {
   })
 
   playButton.addEventListener('click', () => {
+    const { context } = ensureAudioGraph()
+    const resumePromise = unlockAudio(context)
     void (async () => {
-      if (audioContext.state === 'suspended') await audioContext.resume()
+      await resumePromise
       if (track.isPlaying()) {
         track.pause()
       } else {
@@ -237,25 +326,30 @@ function renderTrackRow(track: MixerTrack): HTMLElement {
 }
 
 document.querySelector<HTMLButtonElement>('#mixer-add')?.addEventListener('click', () => {
+  const { context, mixer } = ensureAudioGraph()
+  void unlockAudio(context)
+
   let row: HTMLElement
   const track = mixer.addTrack({
     onChange: () => {
-      const refreshed = renderTrackRow(track)
+      const refreshed = renderTrackRow(track, mixer)
       row.replaceWith(refreshed)
       row = refreshed
     },
   })
-  row = renderTrackRow(track)
+  row = renderTrackRow(track, mixer)
   tracksContainer?.appendChild(row)
 })
 
 document.querySelector<HTMLButtonElement>('#mixer-play-all')?.addEventListener('click', () => {
+  const { context, mixer } = ensureAudioGraph()
+  const resumePromise = unlockAudio(context)
   void (async () => {
-    if (audioContext.state === 'suspended') await audioContext.resume()
+    await resumePromise
     mixer.playAll()
   })()
 })
 
 document.querySelector<HTMLButtonElement>('#mixer-pause-all')?.addEventListener('click', () => {
-  mixer.pauseAll()
+  graph?.mixer.pauseAll()
 })

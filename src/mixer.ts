@@ -73,7 +73,7 @@ export class MixerTrack {
     this.lastPrompt = prompt
     this.callbacks.onChange?.()
     try {
-      const result = await this.provider.generateTrack(prompt)
+      const result = await this.provider.generateTrack(prompt, { sampleRate: this.ctx.sampleRate })
       this.history.push(result)
       this.historyIndex = this.history.length - 1
       this.loadCurrentBuffer()

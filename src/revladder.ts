@@ -110,7 +110,7 @@ export class RevLadder {
       const { buffer } = await this.provider.generateSfx(
         `engine rev band ${i} at ${rpm} rpm`,
         this.bandDurationSeconds,
-        { baseFrequency },
+        { baseFrequency, sampleRate: this.ctx.sampleRate },
       )
 
       const source = this.ctx.createBufferSource()

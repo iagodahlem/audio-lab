@@ -21,6 +21,16 @@ export interface GenerationResult {
 
 export interface GenerateTrackOptions {
   durationSeconds?: number
+  /**
+   * Sample rate to render at. Callers should pass the live AudioContext's
+   * `sampleRate` so the OfflineAudioContext used for rendering matches it
+   * exactly -- iOS Safari is picky about buffers whose sample rate differs
+   * from the destination context's, so rendering at a mismatched rate (the
+   * previous hardcoded 44100) risked silent or distorted playback on
+   * devices whose native rate is something else (commonly 48000).
+   * Defaults to 44100 for standalone/non-live-context use.
+   */
+  sampleRate?: number
 }
 
 export interface GenerateSfxOptions {
@@ -30,6 +40,8 @@ export interface GenerateSfxOptions {
    * prompt-driven synth. This is what the rev ladder uses for each band.
    */
   baseFrequency?: number
+  /** See GenerateTrackOptions.sampleRate. */
+  sampleRate?: number
 }
 
 export interface GenerationProvider {
@@ -41,7 +53,7 @@ export interface GenerationProvider {
   ): Promise<GenerationResult>
 }
 
-const SAMPLE_RATE = 44100
+const DEFAULT_SAMPLE_RATE = 44100
 
 /** djb2-ish string hash -> unsigned 32-bit int, used to seed the PRNG per prompt. */
 function hashString(str: string): number {
@@ -72,8 +84,11 @@ function renderNoiseBuffer(
   seconds: number,
   rand: () => number,
 ): AudioBuffer {
-  const length = Math.max(1, Math.floor(seconds * SAMPLE_RATE))
-  const buffer = ctx.createBuffer(1, length, SAMPLE_RATE)
+  // Use the offline context's own sample rate (not a module-level
+  // constant) so this buffer's length always matches whatever rate the
+  // caller rendered ctx at.
+  const length = Math.max(1, Math.floor(seconds * ctx.sampleRate))
+  const buffer = ctx.createBuffer(1, length, ctx.sampleRate)
   const data = buffer.getChannelData(0)
   for (let i = 0; i < length; i++) {
     data[i] = rand() * 2 - 1
@@ -101,11 +116,15 @@ function applyGainEnvelope(
  * different prompts audibly differ (different pitches, waveforms, layer
  * counts) while the same prompt always renders the same way.
  */
-async function synthesizeTrack(prompt: string, durationSeconds: number): Promise<AudioBuffer> {
+async function synthesizeTrack(
+  prompt: string,
+  durationSeconds: number,
+  sampleRate: number,
+): Promise<AudioBuffer> {
   const seed = hashString(prompt)
   const rand = mulberry32(seed)
-  const length = Math.max(1, Math.floor(durationSeconds * SAMPLE_RATE))
-  const ctx = new OfflineAudioContext(2, length, SAMPLE_RATE)
+  const length = Math.max(1, Math.floor(durationSeconds * sampleRate))
+  const ctx = new OfflineAudioContext(2, length, sampleRate)
 
   const master = ctx.createGain()
   master.gain.value = 0.5
@@ -172,9 +191,10 @@ async function synthesizeEngineTone(
   baseFrequency: number,
   durationSeconds: number,
   rand: () => number,
+  sampleRate: number,
 ): Promise<AudioBuffer> {
-  const length = Math.max(1, Math.floor(durationSeconds * SAMPLE_RATE))
-  const ctx = new OfflineAudioContext(1, length, SAMPLE_RATE)
+  const length = Math.max(1, Math.floor(durationSeconds * sampleRate))
+  const ctx = new OfflineAudioContext(1, length, sampleRate)
 
   const master = ctx.createGain()
   master.gain.value = 0.6
@@ -232,11 +252,15 @@ async function synthesizeEngineTone(
  * that don't specify a base frequency -- i.e. anything that isn't a rev
  * ladder band.
  */
-async function synthesizeGenericSfx(prompt: string, durationSeconds: number): Promise<AudioBuffer> {
+async function synthesizeGenericSfx(
+  prompt: string,
+  durationSeconds: number,
+  sampleRate: number,
+): Promise<AudioBuffer> {
   const seed = hashString(prompt)
   const rand = mulberry32(seed)
-  const length = Math.max(1, Math.floor(durationSeconds * SAMPLE_RATE))
-  const ctx = new OfflineAudioContext(1, length, SAMPLE_RATE)
+  const length = Math.max(1, Math.floor(durationSeconds * sampleRate))
+  const ctx = new OfflineAudioContext(1, length, sampleRate)
 
   const master = ctx.createGain()
   master.connect(ctx.destination)
@@ -268,7 +292,8 @@ async function synthesizeGenericSfx(prompt: string, durationSeconds: number): Pr
 export class MockProvider implements GenerationProvider {
   async generateTrack(prompt: string, opts: GenerateTrackOptions = {}): Promise<GenerationResult> {
     const durationSeconds = opts.durationSeconds ?? 4
-    const buffer = await synthesizeTrack(prompt, durationSeconds)
+    const sampleRate = opts.sampleRate ?? DEFAULT_SAMPLE_RATE
+    const buffer = await synthesizeTrack(prompt, durationSeconds, sampleRate)
     return {
       buffer,
       metadata: {
@@ -287,10 +312,11 @@ export class MockProvider implements GenerationProvider {
   ): Promise<GenerationResult> {
     const seed = hashString(prompt)
     const rand = mulberry32(seed)
+    const sampleRate = opts.sampleRate ?? DEFAULT_SAMPLE_RATE
     const buffer =
       opts.baseFrequency !== undefined
-        ? await synthesizeEngineTone(opts.baseFrequency, durationSeconds, rand)
-        : await synthesizeGenericSfx(prompt, durationSeconds)
+        ? await synthesizeEngineTone(opts.baseFrequency, durationSeconds, rand, sampleRate)
+        : await synthesizeGenericSfx(prompt, durationSeconds, sampleRate)
     return {
       buffer,
       metadata: {

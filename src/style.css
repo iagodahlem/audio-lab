@@ -41,6 +41,15 @@ header p {
   font-size: 0.85rem;
 }
 
+header p + p {
+  margin-top: 6px;
+}
+
+.audio-status {
+  font-variant-numeric: tabular-nums;
+  color: var(--accent);
+}
+
 .panel {
   background: var(--panel);
   border: 1px solid var(--border);

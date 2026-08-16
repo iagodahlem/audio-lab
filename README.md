@@ -44,6 +44,8 @@ pnpm dev
 
 Open the URL it prints. Click "Start audio + load bands" in the rev ladder panel (Web Audio requires a user gesture before it can play), then drag the RPM slider.
 
+On iPhone/iPad, if the page shows `audio: running` and you still hear nothing, check the physical silent/ring switch -- it mutes Web Audio output in Safari and there's no way to code around it.
+
 ## Scripts
 
 - `pnpm dev` - start the dev server
